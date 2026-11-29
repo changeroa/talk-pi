@@ -4,7 +4,8 @@
 
 export type Sql = <T = Record<string, string | number | null>>(strings: TemplateStringsArray, ...values: (string | number | null)[]) => T[];
 
-export type OutLine = { cursor: number; inboxId: number; kind: "ack" | "done"; text: string; at: number };
+/** msg: a line talk-pi starts on its own (inbox id 0); ack/done answer one inbox instruction. */
+export type OutLine = { cursor: number; inboxId: number; kind: "ack" | "done" | "msg"; text: string; at: number };
 export type Pending = { id: number; text: string };
 
 export const MAX_INSTRUCTION_CHARS = 8_000;
@@ -43,6 +44,14 @@ export function finish(sql: Sql, id: number, result: string, now = Date.now()): 
   if (!updated.length) return false;
   sql`INSERT INTO kk_mail_out (inbox_id, kind, text, at) VALUES (${id}, 'done', ${`done #${id} ${oneLine(result) || "(no text)"}`}, ${now})`;
   return true;
+}
+
+/** Appends a message talk-pi starts itself; returns its cursor, or undefined for empty/oversized text. */
+export function postMessage(sql: Sql, text: string, now = Date.now()): number | undefined {
+  const body = oneLine(text);
+  if (!body || body.length > MAX_INSTRUCTION_CHARS) return undefined;
+  const [row] = sql<{ cursor: number }>`INSERT INTO kk_mail_out (inbox_id, kind, text, at) VALUES (0, 'msg', ${`msg ${body}`}, ${now}) RETURNING cursor`;
+  return Number(row.cursor);
 }
 
 export function readOutbox(sql: Sql, since: number, limit = 100): OutLine[] {

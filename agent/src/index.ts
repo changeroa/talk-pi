@@ -1,5 +1,5 @@
 import { Agent, getAgentByName, routeAgentRequest, type Connection, type WSMessage } from "agents";
-import { enqueue, finish, migrateMailbox, nextPending, parseInstruction, readOutbox, type OutLine, type Sql } from "./mailbox";
+import { enqueue, finish, migrateMailbox, nextPending, parseInstruction, postMessage, readOutbox, type OutLine, type Sql } from "./mailbox";
 import { PiHarness } from "agents/harness/pi";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import type { Model } from "@earendil-works/pi-ai";
@@ -226,6 +226,21 @@ export class TalkPi extends Agent<Env> {
         return text(`saved ${args.path}`);
       },
     };
+    const LeadMessage = obj({ text: str({ description: "리드에게 보낼 한두 문장." }) });
+    const messageLead: ToolRegistration<typeof LeadMessage> = {
+      name: "message_lead",
+      description: "비서실장 에이전트(리드)에게 먼저 메시지를 보낸다. 우편함 outbox에 msg 줄로 기록되고 리드가 읽는다.",
+      parameters: LeadMessage,
+      replay: "safe",
+      execute: async (args, api) => {
+        const cursor = postMessage(this.mailSql, args.text);
+        if (cursor === undefined) return fail("text must be non-empty and at most 8000 characters");
+        const turn = this.turnFor(String(api.conversationId));
+        if (turn) this.appendEvent(turn.chatId, "tool_call", JSON.stringify(args), "message_lead");
+        log("mailbox_msg", { cursor });
+        return text(`sent to lead (cursor ${cursor})`);
+      },
+    };
     return {
       name: "talk-pi.primary",
       sections: [
@@ -238,7 +253,7 @@ export class TalkPi extends Agent<Env> {
           },
         },
       ],
-      tools: [memory],
+      tools: [memory, messageLead],
     };
   }
 
@@ -358,7 +373,7 @@ export class TalkPi extends Agent<Env> {
     const kTurn: KibitzerTurn = { ...turn, nudged: 0 };
     this.kibitzerTurns.set(sessionId, kTurn);
     try {
-      const result = await this.harness.session(sessionId).prompt(envelope, { operationId: `kibitzer:${messageId}` });
+      const result = await (await this.session(sessionId, this.env.KIBITZER_MODEL_ID)).prompt(envelope, { operationId: `kibitzer:${messageId}` });
       log("kibitzer_turn", { chatId: turn.chatId, kind: state ? "wake" : "seed", candidates: candidates.map((c) => c.path), nudged: kTurn.nudged, status: result.status });
     } finally {
       this.kibitzerTurns.delete(sessionId);
@@ -505,6 +520,13 @@ export class TalkPi extends Agent<Env> {
     return readOutbox(this.mailSql, since);
   }
 
+  /** A session pinned to the configured model: sessions store their model at creation, so a renamed model would strand them. */
+  private async session(sessionId: string, modelId: string) {
+    const session = this.harness.session(sessionId);
+    await session.setModel({ provider: PROVIDER_ID, id: modelId });
+    return session;
+  }
+
   private draining = false;
 
   /** Runs pending lead instructions one at a time in arrival order; each ends with exactly one done line. */
@@ -524,7 +546,7 @@ export class TalkPi extends Agent<Env> {
           const sessionId = String(row.session_id);
           this.sql`INSERT OR REPLACE INTO kk_turn (session_id, chat_id, sender_id) VALUES (${sessionId}, ${MAILBOX_CHAT}, ${MAILBOX_SENDER})`;
           this.appendEvent(MAILBOX_CHAT, "prompt", m.text);
-          const out = await this.harness.session(sessionId).prompt(m.text, { operationId: `mailbox:${m.id}` });
+          const out = await (await this.session(sessionId, this.env.MODEL_ID)).prompt(m.text, { operationId: `mailbox:${m.id}` });
           result = out.status === "done" ? (out.text?.trim() ?? "") : `error: turn ${out.status}${out.reason ? ` (${out.reason})` : ""}`;
           if (out.status === "done" && result) this.appendEvent(MAILBOX_CHAT, "assistant", result);
         } catch (err) {
@@ -549,7 +571,7 @@ export class TalkPi extends Agent<Env> {
     const recalled = this.takeRecalled(msg.chatId);
 
     const prompt = [...recalled, userText].join("\n\n");
-    const result = await this.harness.session(sessionId).prompt(prompt, { operationId: `kakao:${msg.messageId}` });
+    const result = await (await this.session(sessionId, this.env.MODEL_ID)).prompt(prompt, { operationId: `kakao:${msg.messageId}` });
     const out = result.status === "done" ? result.text?.trim() : undefined;
     const reply = out === NO_REPLY ? undefined : out;
     log("turn", { chatId: msg.chatId, messageId: msg.messageId, status: result.status, reason: result.reason, recalled: recalled.length, silent: out === NO_REPLY });

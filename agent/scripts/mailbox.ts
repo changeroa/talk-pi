@@ -2,7 +2,7 @@
 // Lead side of the talk-pi mailbox.
 //   bun scripts/mailbox.ts send "<instruction>"   -> {"id": N}
 //   bun scripts/mailbox.ts read [since]           -> outbox lines after a cursor
-//   bun scripts/mailbox.ts watch <log file>       -> appends new outbox lines to the log (tail/monitor it to be woken)
+//   bun scripts/mailbox.ts watch <log file>       -> appends each new outbox line (ack/done/msg) to the log as one JSON line
 // Config: TALK_PI_URL (https://<worker host>) and MAILBOX_TOKEN, from the environment or $TALK_PI_CONFIG/mailbox.env.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -37,7 +37,7 @@ if (cmd === "send") {
   for (;;) {
     try {
       for (const l of await read(since)) {
-        appendFileSync(arg, `${new Date(l.at).toISOString()} ${l.text}\n`);
+        appendFileSync(arg, `${JSON.stringify({ ...l, iso: new Date(l.at).toISOString() })}\n`);
         since = l.cursor;
         writeFileSync(cursorFile, String(since));
       }

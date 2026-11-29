@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { enqueue, finish, MAX_INSTRUCTION_CHARS, migrateMailbox, nextPending, parseInstruction, readOutbox, type Sql } from "../src/mailbox";
+import { enqueue, finish, MAX_INSTRUCTION_CHARS, migrateMailbox, nextPending, parseInstruction, postMessage, readOutbox, type Sql } from "../src/mailbox";
 
 function sqlite(): Sql {
   const db = new Database(":memory:");
@@ -47,6 +47,18 @@ describe("lead mailbox", () => {
     const after = readOutbox(sql, ack.cursor);
     expect(after.map((l) => [l.kind, l.text])).toEqual([["done", `done #${id} pong`]]);
     expect(readOutbox(sql, after[0].cursor)).toEqual([]);
+  });
+
+  test("talk-pi can start a msg line that the lead reads after the cursor", () => {
+    const sql = box();
+    const id = enqueue(sql, "ping", 1);
+    const [ack] = readOutbox(sql, 0);
+    const cursor = postMessage(sql, "hello\nlead", 2);
+    expect(cursor).toBeGreaterThan(ack.cursor);
+    expect(readOutbox(sql, ack.cursor)).toEqual([{ cursor: cursor!, inboxId: 0, kind: "msg", text: "msg hello lead", at: 2 }]);
+    expect(nextPending(sql)).toEqual({ id, text: "ping" });
+    expect(postMessage(sql, "   ")).toBeUndefined();
+    expect(postMessage(sql, "x".repeat(MAX_INSTRUCTION_CHARS + 1))).toBeUndefined();
   });
 
   test("long instructions are summarized in the ack but kept whole for the turn", () => {
