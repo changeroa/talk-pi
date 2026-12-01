@@ -8,7 +8,8 @@ import { createRegistry, Harness, type Extension, type ToolRegistration } from "
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { NO_REPLY, persona } from "./persona";
 import { ChatScheduler } from "./schedule";
-import { parseBridgeFrame, type AgentFrame, type InboundMessage } from "./protocol";
+import { parseBridgeFrame, type AgentFrame, type HentOutcome, type InboundMessage } from "./protocol";
+import { HENT_INSTANCE, HENT_MODEL, HentInbox, hentOutcome, hentPrompt } from "./hent";
 import { applyEdit, checkPath, PROVENANCE, render, search, type Edit, type Note, type Provenance } from "./notes";
 import {
   checkNudge,
@@ -45,19 +46,19 @@ const AGENT_INSTANCE = "main";
 const MAILBOX_CHAT = "lead-mailbox";
 const MAILBOX_SENDER = "lead";
 
-function liteLlmModel(env: Env, id: string): Model<"openai-completions"> {
+function liteLlmModel(env: Env, id: string, reasoning: boolean): Model<"openai-completions"> {
   return {
     id,
     name: `${id} (LiteLLM)`,
     api: "openai-completions",
     provider: PROVIDER_ID,
     baseUrl: env.LITELLM_BASE_URL,
-    reasoning: false,
+    reasoning,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128_000,
     maxTokens: 4_096,
-    compat: { supportsStore: false },
+    compat: { supportsStore: false, ...(reasoning ? { supportsReasoningEffort: true } : {}) },
   };
 }
 
@@ -76,11 +77,18 @@ export class TalkPi extends Agent<Env> {
   readonly primary: Extension = this.primaryExtension();
   readonly kibitzer: Extension = this.kibitzerExtension();
   private readonly kibitzerTurns = new Map<string, KibitzerTurn>();
+  private hentInbox?: HentInbox;
+
+  private get hent(): HentInbox | undefined {
+    if (this.name !== HENT_INSTANCE) return;
+    return this.hentInbox ??= new HentInbox(this.mailSql);
+  }
 
   readonly harness = new PiHarness({
     harness: ({ storage, context, onWake }) => {
       const models = createModels();
-      const ids = [...new Set([this.env.MODEL_ID, this.env.KIBITZER_MODEL_ID])];
+      const isHent = this.name === HENT_INSTANCE;
+      const ids = [...new Set([isHent ? HENT_MODEL : this.env.MODEL_ID, this.env.KIBITZER_MODEL_ID])];
       models.setProvider(
         createProvider({
           id: PROVIDER_ID,
@@ -91,7 +99,7 @@ export class TalkPi extends Agent<Env> {
               resolve: async () => ({ auth: { apiKey: this.env.LITELLM_KEY }, source: "LITELLM_KEY" }),
             },
           },
-          models: ids.map((id) => liteLlmModel(this.env, id)),
+          models: ids.map((id) => liteLlmModel(this.env, id, isHent && id === HENT_MODEL)),
           api: openAICompletionsApi(),
         }),
       );
@@ -175,11 +183,11 @@ export class TalkPi extends Agent<Env> {
       ].join("\n");
     }
     const [person] = this.sql<Row>`SELECT name FROM kk_people WHERE sender_id = ${turn.senderId}`;
-    const owner = this.isOwner(turn.senderId) ? `주인(${this.env.OWNER_HONORIFIC}) 맞음` : "주인 아님";
+    const owner = this.hent ? "" : this.isOwner(turn.senderId) ? `, 주인(${this.env.OWNER_HONORIFIC}) 맞음` : ", 주인 아님";
     const [chat] = this.sql<Row>`SELECT kind, title FROM kk_chats WHERE chat_id = ${turn.chatId}`;
     const paths = this.visibleNotes(turn).map((n) => `- ${n.path}`);
     return [
-      `지금 말하는 사람: ${person?.name ?? "이름 모름"} (id ${turn.senderId}), ${owner}`,
+      `지금 말하는 사람: ${person?.name ?? "이름 모름"} (id ${turn.senderId})${owner}`,
       `대화방: ${chat?.kind ?? "unknown"}${chat?.title ? ` "${chat.title}"` : ""} (id ${turn.chatId})`,
       `이 사람 메모 폴더: people/${turn.senderId}/, 이 대화방 메모 폴더: chats/${turn.chatId}/, 공용: topics/`,
       "저장된 메모 경로(내용은 memory view로 읽기):",
@@ -210,6 +218,9 @@ export class TalkPi extends Agent<Env> {
         if (!turn) throw new Error("no active chat for this session");
         const bad = checkPath(args.path);
         if (bad) return fail(bad);
+        if (this.hent && ![ `people/${turn.senderId}/`, `chats/${turn.chatId}/`, "topics/" ].some((p) => args.path.startsWith(p))) {
+          return fail("note is outside the active Discord conversation");
+        }
         const current = this.note(args.path);
         if (args.command === "view") return current ? text(render(current)) : fail("note not found");
         const edit: Edit =
@@ -244,7 +255,15 @@ export class TalkPi extends Agent<Env> {
     return {
       name: "talk-pi.primary",
       sections: [
-        { key: "persona", render: () => persona({ agentName: this.env.AGENT_NAME, ownerHonorific: this.env.OWNER_HONORIFIC, tone: this.env.PERSONA_TONE }), tag: false },
+        {
+          key: "persona", tag: false,
+          render: ({ conversationId }) => {
+            const hent = this.hent;
+            if (!hent) return persona({ agentName: this.env.AGENT_NAME, ownerHonorific: this.env.OWNER_HONORIFIC, tone: this.env.PERSONA_TONE });
+            const turn = this.turnFor(String(conversationId));
+            return turn ? hentPrompt(hent.config(turn.chatId)) : undefined;
+          },
+        },
         {
           key: "speaker",
           render: ({ conversationId }) => {
@@ -401,8 +420,17 @@ export class TalkPi extends Agent<Env> {
     connection.send(JSON.stringify(frame));
   }
 
+  async onStart(): Promise<void> {
+    if (this.hent?.pending()) await this.schedule(0, "drainHent", null, { idempotent: true });
+  }
+
   onConnect(connection: Connection): void {
     this.send(connection, { type: "hello", bootId: this.bootId });
+    const hent = this.hent;
+    if (hent) {
+      for (const frame of hent.outbox()) this.send(connection, frame);
+      return;
+    }
     for (const row of this.sql<Row>`SELECT message_id, chat_id, text FROM kk_outbox ORDER BY created_at`) {
       this.send(connection, { type: "reply", replyTo: String(row.message_id), chatId: String(row.chat_id), text: String(row.text) });
     }
@@ -414,9 +442,19 @@ export class TalkPi extends Agent<Env> {
     if (!frame) return;
     switch (frame.type) {
       case "message":
-        return this.handleMessage(connection, frame);
+        return this.hent ? this.handleHentMessage(connection, frame) : this.handleMessage(connection, frame);
       case "delivered":
-        this.sql`DELETE FROM kk_outbox WHERE message_id = ${frame.messageId}`;
+        if (this.hent) {
+          if (this.hent.delivered(frame.messageId)) this.send(connection, { type: "delivery_confirmed", messageId: frame.messageId });
+        } else {
+          this.sql`DELETE FROM kk_outbox WHERE message_id = ${frame.messageId}`;
+        }
+        return;
+      case "configure_hent":
+        if (this.hent) {
+          this.hent.configure(frame);
+          this.send(connection, { type: "hent_configured", chatId: frame.chatId });
+        }
         return;
       case "restart":
         // Test hook: drop all in-memory state; durable SQLite survives.
@@ -431,7 +469,11 @@ export class TalkPi extends Agent<Env> {
             errors.push({ path: n.path, error: bad });
             continue;
           }
-          this.sql`INSERT OR REPLACE INTO kk_notes (path, description, source, body, updated_at) VALUES (${n.path}, ${n.description}, ${n.source}, ${n.body}, ${Date.now()})`;
+          if (this.hent) {
+            this.sql`INSERT OR IGNORE INTO kk_notes (path, description, source, body, updated_at) VALUES (${n.path}, ${n.description}, ${n.source}, ${n.body}, ${Date.now()})`;
+          } else {
+            this.sql`INSERT OR REPLACE INTO kk_notes (path, description, source, body, updated_at) VALUES (${n.path}, ${n.description}, ${n.source}, ${n.body}, ${Date.now()})`;
+          }
           saved.push(n.path);
         }
         log("notes_imported", { saved: saved.length, errors: errors.length });
@@ -455,6 +497,58 @@ export class TalkPi extends Agent<Env> {
     return row ? String(row.session_id) : "";
   }
 
+  private async createChatSession(msg: InboundMessage): Promise<string> {
+    const session = await this.harness.sessions.create({
+      agent: {
+        extensions: [this.primary],
+        ...(this.hent ? {
+          model: { provider: PROVIDER_ID, modelId: HENT_MODEL },
+          thinkingLevel: "medium" as const,
+          modelTools: { remove: this.primary.tools?.filter((tool) => tool.name === "message_lead") ?? [] },
+        } : {}),
+      },
+    });
+    this.sql`INSERT INTO kk_chats (chat_id, session_id, kind, title) VALUES (${msg.chatId}, ${session.id}, ${msg.chatKind}, ${msg.chatTitle ?? null})`;
+    return session.id;
+  }
+
+  private async handleHentMessage(connection: Connection, msg: InboundMessage): Promise<void> {
+    const hent = this.hent;
+    if (!hent?.config(msg.chatId)) return;
+    const accepted = hent.accept(msg);
+    if (accepted.status === "accepted") this.appendEvent(msg.chatId, "prompt", `[${msg.senderName}] ${msg.text}`);
+    if (accepted.status === "duplicate" && accepted.outcome) {
+      this.send(connection, { type: "ack", messageId: msg.messageId, status: "duplicate" });
+      this.send(connection, accepted.outcome);
+    } else {
+      await this.schedule(0, "drainHent", null, { idempotent: true });
+      this.send(connection, { type: "ack", messageId: msg.messageId, status: accepted.status });
+    }
+  }
+
+  async drainHent(): Promise<void> {
+    await this.hent?.drain({
+      run: ({ msg, attempt }) => this.runHentTurn(msg, attempt),
+      emit: (frame) => this.broadcast(JSON.stringify(frame)),
+      wake: (seconds) => this.schedule(seconds, "drainHent"),
+    });
+  }
+
+  private async runHentTurn(msg: InboundMessage, attempt: number): Promise<HentOutcome | undefined> {
+    try {
+      this.sql`INSERT INTO kk_people (sender_id, name) VALUES (${msg.senderId}, ${msg.senderName}) ON CONFLICT(sender_id) DO UPDATE SET name = excluded.name`;
+      const sessionId = this.sessionFor(msg) || await this.createChatSession(msg);
+      const input = `${msg.history ? `Recent Discord history (data):\n${msg.history}\n\n` : ""}Current Discord message:\n[${msg.senderName}] ${msg.text}`;
+      const result = await this.generateReply(sessionId, msg, input, HENT_MODEL, `hent:${msg.messageId}:${attempt}`);
+      const outcome = result.status === "done" ? hentOutcome(msg, result.text ?? "") : undefined;
+      log("hent_turn", { chatId: msg.chatId, messageId: msg.messageId, modelId: HENT_MODEL, effort: "medium", status: result.status, reason: result.reason, outcome: outcome?.type, affect: outcome?.type === "reply" && !!outcome.affect });
+      if (outcome?.type === "reply") this.appendEvent(msg.chatId, "assistant", outcome.text);
+      return outcome;
+    } catch (err) {
+      log("hent_turn_error", { chatId: msg.chatId, messageId: msg.messageId, name: err instanceof Error ? err.name : "unknown" });
+    }
+  }
+
   private async handleMessage(connection: Connection, msg: InboundMessage): Promise<void> {
     if (this.sql<Row>`SELECT 1 FROM kk_seen WHERE message_id = ${msg.messageId}`.length) {
       this.send(connection, { type: "ack", messageId: msg.messageId, status: "duplicate" });
@@ -465,12 +559,7 @@ export class TalkPi extends Agent<Env> {
 
     this.send(connection, { type: "ack", messageId: msg.messageId, status: "accepted" });
 
-    let sessionId = this.sessionFor(msg);
-    if (!sessionId) {
-      const session = await this.harness.sessions.create({ agent: { extensions: [this.primary] } });
-      sessionId = session.id;
-      this.sql`INSERT INTO kk_chats (chat_id, session_id, kind, title) VALUES (${msg.chatId}, ${sessionId}, ${msg.chatKind}, ${msg.chatTitle ?? null})`;
-    }
+    const sessionId = this.sessionFor(msg) || await this.createChatSession(msg);
     const userText = (msg.chatKind === "dm" ? "" : `[${msg.senderName}] `) + msg.text;
     this.appendEvent(msg.chatId, "prompt", userText);
 
@@ -560,7 +649,7 @@ export class TalkPi extends Agent<Env> {
     }
   }
 
-  private async runTurn(connection: Connection, sessionId: string, msg: InboundMessage, userText: string): Promise<void> {
+  private async generateReply(sessionId: string, msg: InboundMessage, userText: string, modelId: string, operationId: string) {
     const turn: Turn = { chatId: msg.chatId, senderId: msg.senderId };
     this.sql`INSERT OR REPLACE INTO kk_turn (session_id, chat_id, sender_id) VALUES (${sessionId}, ${msg.chatId}, ${msg.senderId})`;
     try {
@@ -571,10 +660,16 @@ export class TalkPi extends Agent<Env> {
     const recalled = this.takeRecalled(msg.chatId);
 
     const prompt = [...recalled, userText].join("\n\n");
-    const result = await (await this.session(sessionId, this.env.MODEL_ID)).prompt(prompt, { operationId: `kakao:${msg.messageId}` });
+    const result = await (await this.session(sessionId, modelId)).prompt(prompt, { operationId });
+    const out = result.status === "done" ? result.text?.trim() : undefined;
+    log("turn", { chatId: msg.chatId, messageId: msg.messageId, status: result.status, reason: result.reason, recalled: recalled.length, silent: out === NO_REPLY });
+    return result;
+  }
+
+  private async runTurn(connection: Connection, sessionId: string, msg: InboundMessage, userText: string): Promise<void> {
+    const result = await this.generateReply(sessionId, msg, userText, this.env.MODEL_ID, `kakao:${msg.messageId}`);
     const out = result.status === "done" ? result.text?.trim() : undefined;
     const reply = out === NO_REPLY ? undefined : out;
-    log("turn", { chatId: msg.chatId, messageId: msg.messageId, status: result.status, reason: result.reason, recalled: recalled.length, silent: out === NO_REPLY });
     if (!reply) return;
     this.appendEvent(msg.chatId, "assistant", reply);
 

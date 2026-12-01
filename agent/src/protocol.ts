@@ -12,22 +12,32 @@ export type InboundMessage = {
   senderName: string;
   text: string;
   ts: number;
+  history?: string;
 };
+
+export type HentConfig = { chatId: string; persona: string; rules: string };
 
 export type BridgeFrame =
   | InboundMessage
   | { type: "delivered"; messageId: string }
   | { type: "restart" }
+  | ({ type: "configure_hent" } & HentConfig)
   /** Operator frames: bulk-write notes and read them back by path prefix. */
   | { type: "import_notes"; notes: ImportNote[] }
   | { type: "read_notes"; prefix: string };
 
 export type ImportNote = { path: string; description: string; source: Provenance; body: string };
 
+export type HentOutcome =
+  | { type: "reply"; replyTo: string; chatId: string; text: string; affect?: string }
+  | { type: "skip"; replyTo: string; chatId: string };
+
 export type AgentFrame =
   | { type: "hello"; bootId: string }
   | { type: "ack"; messageId: string; status: "accepted" | "duplicate" }
-  | { type: "reply"; replyTo: string; chatId: string; text: string }
+  | { type: "delivery_confirmed"; messageId: string }
+  | HentOutcome
+  | { type: "hent_configured"; chatId: string }
   | { type: "imported"; saved: string[]; errors: { path: string; error: string }[] }
   | { type: "notes"; notes: ImportNote[] };
 
@@ -46,6 +56,12 @@ export function parseBridgeFrame(raw: string): BridgeFrame | undefined {
   switch (f.type) {
     case "restart":
       return { type: "restart" };
+    case "configure_hent":
+      return typeof f.chatId === "string" && /^[\w-]{1,64}$/.test(f.chatId) &&
+        typeof f.persona === "string" && !!f.persona.trim() && f.persona.length <= 40_000 &&
+        typeof f.rules === "string" && f.rules.length <= 24_000
+        ? { type: "configure_hent", chatId: f.chatId, persona: f.persona, rules: f.rules }
+        : undefined;
     case "read_notes":
       return typeof f.prefix === "string" ? { type: "read_notes", prefix: f.prefix } : undefined;
     case "import_notes": {
@@ -72,6 +88,7 @@ export function parseBridgeFrame(raw: string): BridgeFrame | undefined {
         senderName: typeof f.senderName === "string" && f.senderName ? f.senderName : "이름 모름",
         text: f.text as string,
         ts: f.ts,
+        ...(typeof f.history === "string" && f.history.length <= 36_000 ? { history: f.history } : {}),
       };
     default:
       return undefined;
