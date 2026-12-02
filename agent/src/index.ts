@@ -9,7 +9,7 @@ import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { NO_REPLY, persona } from "./persona";
 import { ChatScheduler } from "./schedule";
 import { parseBridgeFrame, type AgentFrame, type HentOutcome, type InboundMessage } from "./protocol";
-import { HENT_INSTANCE, HENT_MODEL, HentInbox, hentOutcome, hentPrompt } from "./hent";
+import { HENT_INSTANCE, HENT_KIBITZER_MODEL, HENT_MODEL, HentInbox, hentOutcome, hentPrompt } from "./hent";
 import { applyEdit, checkPath, PROVENANCE, render, search, type Edit, type Note, type Provenance } from "./notes";
 import {
   checkNudge,
@@ -84,11 +84,15 @@ export class TalkPi extends Agent<Env> {
     return this.hentInbox ??= new HentInbox(this.mailSql);
   }
 
+  private get kibitzerModel(): string {
+    return this.name === HENT_INSTANCE ? HENT_KIBITZER_MODEL : this.env.KIBITZER_MODEL_ID;
+  }
+
   readonly harness = new PiHarness({
     harness: ({ storage, context, onWake }) => {
       const models = createModels();
       const isHent = this.name === HENT_INSTANCE;
-      const ids = [...new Set([isHent ? HENT_MODEL : this.env.MODEL_ID, this.env.KIBITZER_MODEL_ID])];
+      const ids = [...new Set([isHent ? HENT_MODEL : this.env.MODEL_ID, this.kibitzerModel])];
       models.setProvider(
         createProvider({
           id: PROVIDER_ID,
@@ -356,7 +360,7 @@ export class TalkPi extends Agent<Env> {
 
   private async newKibitzerSession(): Promise<string> {
     const session = await this.harness.sessions.create({
-      agent: { extensions: [this.kibitzer], model: { provider: PROVIDER_ID, modelId: this.env.KIBITZER_MODEL_ID }, maxTurns: TOOL_BUDGET + 1 },
+      agent: { extensions: [this.kibitzer], model: { provider: PROVIDER_ID, modelId: this.kibitzerModel }, maxTurns: TOOL_BUDGET + 1 },
     });
     return session.id;
   }
@@ -392,8 +396,8 @@ export class TalkPi extends Agent<Env> {
     const kTurn: KibitzerTurn = { ...turn, nudged: 0 };
     this.kibitzerTurns.set(sessionId, kTurn);
     try {
-      const result = await (await this.session(sessionId, this.env.KIBITZER_MODEL_ID)).prompt(envelope, { operationId: `kibitzer:${messageId}` });
-      log("kibitzer_turn", { chatId: turn.chatId, kind: state ? "wake" : "seed", candidates: candidates.map((c) => c.path), nudged: kTurn.nudged, status: result.status });
+      const result = await (await this.session(sessionId, this.kibitzerModel)).prompt(envelope, { operationId: `kibitzer:${messageId}` });
+      log("kibitzer_turn", { chatId: turn.chatId, modelId: this.kibitzerModel, kind: state ? "wake" : "seed", candidates: candidates.map((c) => c.path), nudged: kTurn.nudged, status: result.status });
     } finally {
       this.kibitzerTurns.delete(sessionId);
     }

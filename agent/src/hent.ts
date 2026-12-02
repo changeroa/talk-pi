@@ -5,6 +5,7 @@ import { ChatScheduler } from "./schedule";
 
 export const HENT_INSTANCE = "hent";
 export const HENT_MODEL = "gpt-6.2-sol";
+export const HENT_KIBITZER_MODEL = "gpt-6-luna";
 const AFFECT = /^(?:(?:100|[1-9]?\d),){23}(?:100|[1-9]?\d)\|(?:100|[1-9]?\d)$/;
 
 export function hentPrompt(config: HentConfig | undefined): string | undefined {
