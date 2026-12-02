@@ -22,9 +22,10 @@ export type BridgeFrame =
   | { type: "delivered"; messageId: string }
   | { type: "restart" }
   | ({ type: "configure_hent" } & HentConfig)
-  /** Operator frames: bulk-write notes and read them back by path prefix. */
+  /** Operator frames: bulk-write notes, read them back by path prefix, and delete them by exact path. */
   | { type: "import_notes"; notes: ImportNote[] }
-  | { type: "read_notes"; prefix: string };
+  | { type: "read_notes"; prefix: string }
+  | { type: "delete_notes"; paths: string[] };
 
 export type ImportNote = { path: string; description: string; source: Provenance; body: string };
 
@@ -39,7 +40,8 @@ export type AgentFrame =
   | HentOutcome
   | { type: "hent_configured"; chatId: string }
   | { type: "imported"; saved: string[]; errors: { path: string; error: string }[] }
-  | { type: "notes"; notes: ImportNote[] };
+  | { type: "notes"; notes: ImportNote[] }
+  | { type: "deleted"; deleted: string[] };
 
 const KINDS: readonly ChatKind[] = ["dm", "group", "open", "unknown"];
 
@@ -64,6 +66,10 @@ export function parseBridgeFrame(raw: string): BridgeFrame | undefined {
         : undefined;
     case "read_notes":
       return typeof f.prefix === "string" ? { type: "read_notes", prefix: f.prefix } : undefined;
+    case "delete_notes":
+      return Array.isArray(f.paths) && f.paths.length > 0 && f.paths.every((p) => typeof p === "string" && p.length > 0)
+        ? { type: "delete_notes", paths: f.paths as string[] }
+        : undefined;
     case "import_notes": {
       if (!Array.isArray(f.notes)) return undefined;
       const notes: ImportNote[] = [];

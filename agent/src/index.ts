@@ -489,6 +489,15 @@ export class TalkPi extends Agent<Env> {
         }));
         return this.send(connection, { type: "notes", notes });
       }
+      case "delete_notes": {
+        const deleted = frame.paths.filter((path) => this.note(path));
+        for (const path of deleted) {
+          this.sql`DELETE FROM kk_notes WHERE path = ${path}`;
+          this.sql`DELETE FROM kk_judged WHERE path = ${path}`;
+        }
+        log("notes_deleted", { deleted: deleted.length });
+        return this.send(connection, { type: "deleted", deleted });
+      }
     }
   }
 

@@ -11,6 +11,9 @@ describe("operator frames and persona tone", () => {
     expect(parseBridgeFrame(JSON.stringify({ type: "import_notes", notes: [{ ...ok, source: "admin" }] }))).toBeUndefined();
     expect(parseBridgeFrame(JSON.stringify({ type: "import_notes", notes: [{ path: "x" }] }))).toBeUndefined();
     expect(parseBridgeFrame(JSON.stringify({ type: "read_notes", prefix: "people/1/" }))).toEqual({ type: "read_notes", prefix: "people/1/" });
+    expect(parseBridgeFrame(JSON.stringify({ type: "delete_notes", paths: ["chats/1/a.md"] }))).toEqual({ type: "delete_notes", paths: ["chats/1/a.md"] });
+    expect(parseBridgeFrame(JSON.stringify({ type: "delete_notes", paths: [] }))).toBeUndefined();
+    expect(parseBridgeFrame(JSON.stringify({ type: "delete_notes", paths: [""] }))).toBeUndefined();
   });
 
   test("tone is appended only when set", () => {
